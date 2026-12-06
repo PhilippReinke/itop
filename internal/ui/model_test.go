@@ -15,7 +15,7 @@ func TestViewFitsTerminal(t *testing.T) {
 	sizes := []struct{ w, h int }{
 		{80, 24}, {60, 18}, {44, 14}, {30, 10},
 	}
-	modes := []string{"", "command", "filter", "confirm", "panel"}
+	modes := []string{"", "logFilter", "filter", "confirm", "panel"}
 	for _, size := range sizes {
 		for _, mode := range modes {
 			m := NewModel(containercli.CLI{})
@@ -46,7 +46,7 @@ func TestViewFitsTerminal(t *testing.T) {
 					)
 				}
 			}
-			if size.h >= 14 &&
+			if mode == "" && size.h >= 14 &&
 				!strings.Contains(lines[len(lines)-1], "q quit") {
 				t.Errorf("%dx%d %s: footer missing", size.w, size.h, mode)
 			}
@@ -56,7 +56,7 @@ func TestViewFitsTerminal(t *testing.T) {
 
 func TestCommandSwitchesView(t *testing.T) {
 	m := NewModel(containercli.CLI{})
-	command := m.command("images")
+	command := m.switchView(1)
 	if m.view != 1 || command == nil {
 		t.Fatalf("view=%d command=%v", m.view, command)
 	}
@@ -64,8 +64,8 @@ func TestCommandSwitchesView(t *testing.T) {
 
 func TestCommandHistoryAndNoTabs(t *testing.T) {
 	m := NewModel(containercli.CLI{})
-	m.command("images")
-	m.command("volumes")
+	m.switchView(1)
+	m.switchView(3)
 	if len(m.history) != 2 {
 		t.Fatalf("history=%v", m.history)
 	}

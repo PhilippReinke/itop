@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/philippreinke/itop/internal/containercli"
 )
 
@@ -30,20 +31,7 @@ func clipWidth(s string, width int) string {
 	if lipgloss.Width(s) <= width {
 		return s
 	}
-	if width == 1 {
-		return "…"
-	}
-	var out strings.Builder
-	used := 0
-	for _, r := range s {
-		rw := lipgloss.Width(string(r))
-		if used+rw > width-1 {
-			break
-		}
-		out.WriteRune(r)
-		used += rw
-	}
-	return out.String() + "…"
+	return ansi.Truncate(s, width, "…")
 }
 func fitWidth(s string, width int) string {
 	clipped := clipWidth(s, width)
@@ -72,7 +60,7 @@ func frameBottom(width int) string {
 }
 func stateStyle(state string) lipgloss.Style {
 	s := strings.ToLower(state)
-	if strings.Contains(s, "running") || strings.Contains(s, "active") {
+	if s == "running" || s == "active" {
 		return goodStyle
 	}
 	if strings.Contains(s, "error") ||
@@ -83,12 +71,36 @@ func stateStyle(state string) lipgloss.Style {
 	return warnStyle
 }
 func (m model) actionHints() string {
+	switch m.mode {
+	case "panel":
+		if m.isLogs() {
+			return "/ filter logs   ↑/↓ scroll   PgUp/PgDn page"
+		}
+		return "↑/↓ scroll   PgUp/PgDn page   Esc back"
+	case "confirm":
+		return "y confirm   n or Esc cancel"
+	case "filter", "logFilter":
+		return "Type to filter   Enter apply   Esc cancel"
+	case "run", "pull":
+		return "Enter an image reference (e.g. alpine:latest)"
+	case "create":
+		return "Enter a name for the new " + strings.TrimSuffix(m.kind(), "s")
+	}
+	if m.busy {
+		if m.service == containercli.ServiceStopped {
+			return "Another action can start when the current one finishes"
+		}
+		if m.kind() == "containers" {
+			return "↵ inspect   l logs   v stats"
+		}
+		return "↵ inspect"
+	}
 	if m.service == containercli.ServiceStopped {
-		return "↵ / s start service   r retry   : switch resource   ? help"
+		return "↵ / s start service   r retry   Tab resources   ? help"
 	}
 	switch m.kind() {
 	case "containers":
-		return "↵ inspect   l logs   v stats   e shell   " +
+		return "↵ inspect  n run  l logs  v stats  e shell  " +
 			"s start   x stop   d delete"
 	case "images":
 		return "↵ inspect   n pull   d delete"
@@ -135,24 +147,33 @@ func (m model) View() string {
 		position = fmt.Sprintf("%d/%d", m.cursor+1, len(rows))
 	}
 	title := fmt.Sprintf("%s  %s", name, position)
-	if m.filter != "" && m.mode != "panel" {
+	if m.filter != "" && !m.panelOpen() {
 		title += "  /" + m.filter
 	}
-	if m.mode == "panel" {
-		title = strings.ToUpper(m.panelTitle)
+	if m.panelOpen() {
+		title = m.panelTitle
 	}
 	title = clipWidth(title, max(1, w-6))
 	b.WriteString(dimStyle.Render(frameTop(title, w)) + "\n")
-	if m.mode == "panel" {
-		help := fitWidth("J/K SCROLL  •  ESC BACK", inner-2)
+	if m.panelOpen() {
+		lines := m.panelLines()
+		help := fitWidth(fmt.Sprintf("Line %d of %d", min(m.panelScroll+1, len(lines)), len(lines)), inner-2)
 		b.WriteString(frameRow(" "+dimStyle.Render(help)+" ", w) + "\n")
-		lines := strings.Split(m.panelBody, "\n")
 		maxScroll := max(0, len(lines)-page)
 		scroll := min(m.panelScroll, maxScroll)
 		for i := 0; i < page; i++ {
 			content := ""
 			if scroll+i < len(lines) {
 				content = lines[scroll+i]
+			}
+			if i == 0 && len(lines) == 0 {
+				content = "No matching log lines."
+			}
+			if i == 0 && m.panelBody == "" {
+				content = "No output."
+				if m.panelLoading {
+					content = "Loading…"
+				}
 			}
 			line := " " + textStyle.Render(fitWidth(content, inner-2)) + " "
 			b.WriteString(frameRow(line, w) + "\n")
@@ -161,8 +182,14 @@ func (m model) View() string {
 		nameW := min(36, max(12, inner*39/100))
 		stateW := min(18, max(10, inner*21/100))
 		detailW := max(1, inner-11-nameW-stateW)
-		stateHeader := "STATUS / SIZE"
-		detailHeader := "IMAGE / DETAIL"
+		stateHeader := "STATUS"
+		detailHeader := "IMAGE"
+		switch m.kind() {
+		case "networks":
+			stateHeader, detailHeader = "DRIVER", "SUBNET"
+		case "volumes":
+			stateHeader, detailHeader = "SIZE", "DRIVER / MOUNT"
+		}
 		if m.kind() == "images" {
 			available := max(3, inner-11)
 			nameW = max(1, available*5/10)
@@ -182,8 +209,22 @@ func (m model) View() string {
 			i := m.offset + slot
 			if i >= len(rows) {
 				content := ""
-				if len(rows) == 0 && slot == 1 {
+				if len(rows) == 0 && slot == 0 {
 					content = "    No " + m.kind() + " found. Press n to create one."
+					if m.kind() == "containers" {
+						content = "  No containers. Press n to run an image."
+					} else if m.kind() == "images" {
+						content = "  No images. Press n to pull one."
+					}
+					if m.filter != "" {
+						content = "  No matches. Press / to edit the filter."
+						if m.mode == "filter" {
+							content = "  No matches. Try a shorter filter."
+						}
+					}
+					if m.listFailed {
+						content = "  Could not load list. Press r to retry."
+					}
 					if m.service == containercli.ServiceChecking {
 						content = "    Checking Apple container service…"
 					}
@@ -211,10 +252,11 @@ func (m model) View() string {
 			detailCol := fitWidth(r.Detail, detailW)
 			plain := fitWidth(prefix+nameCol+"  "+stateCol+"  "+detailCol, inner)
 			if i == m.cursor {
+				plain = "›" + plain[1:]
 				b.WriteString(frameRow(selectStyle.Render(plain), w) + "\n")
 			} else {
 				state := stateStyle(r.State).Render(stateCol)
-				if m.kind() == "images" {
+				if m.kind() != "containers" {
 					state = textStyle.Render(stateCol)
 				}
 				body := prefix + textStyle.Render(nameCol) + "  " +
@@ -230,21 +272,22 @@ func (m model) View() string {
 		status = "Ready"
 	}
 	statusStyle := goodStyle
-	if m.statusError {
+	switch {
+	case m.statusError:
 		statusStyle = badStyle
+	case m.busy:
+		statusStyle = warnStyle
 	}
 	b.WriteString(" " + statusStyle.Render("● "+fitWidth(status, w-4)) + "\n")
-	prompt := "  : resource   / filter   ? help"
+	prompt := "  Tab resources   / filter   ? help"
 	if m.service == containercli.ServiceStopped {
 		prompt = "  [ Enter / s ] Start container service    [ r ] Retry"
 	}
 	switch m.mode {
 	case "confirm":
 		prompt = "  Confirm " + m.pendingLabel + "?  y / n"
-	case "filter":
+	case "filter", "logFilter":
 		prompt = "  /" + m.input + "█"
-	case "command":
-		prompt = "  :" + m.input + "█"
 	case "run":
 		prompt = "  Run image › " + m.input + "█"
 	case "pull":
@@ -253,17 +296,34 @@ func (m model) View() string {
 		prompt = "  Create " + strings.TrimSuffix(m.kind(), "s") +
 			" › " + m.input + "█"
 	case "panel":
-		prompt = "  Esc back   J/K scroll   PgUp/PgDn page"
+		prompt = ""
+		if m.logFilter != "" {
+			prompt = "  /" + m.logFilter
+		}
+	}
+	if strings.HasSuffix(prompt, "█") && lipgloss.Width(prompt) > w-2 {
+		prompt = "…" + ansi.Cut(prompt, lipgloss.Width(prompt)-(w-3), lipgloss.Width(prompt))
 	}
 	b.WriteString(" " + accentStyle.Render(fitWidth(prompt, w-2)) + "\n")
-	footer := fitWidth("esc back   j/k move   r refresh   q quit", w-2)
+	footerText := "↑/↓ move   r refresh   q quit"
+	switch m.mode {
+	case "panel":
+		footerText = "Esc or q back"
+		if m.logFilter != "" {
+			footerText = "Esc clear filter   q back"
+		}
+	case "confirm":
+		footerText = "y confirm   n cancel"
+	case "filter", "logFilter", "run", "pull", "create":
+		footerText = "Enter submit   Esc cancel"
+	}
+	footer := fitWidth(footerText, w-2)
 	b.WriteString(" " + dimStyle.Render(footer))
 	return b.String()
 }
 
 const helpText = `Navigation
-  : enter        Pick a resource in an overlay
-  :name          Open containers, images, networks, or volumes
+  Tab            Pick a resource
   tab/shift+tab  Move down/up in resource picker
   j/k or arrows  Move selection
   g / G          First / last item
@@ -274,7 +334,7 @@ const helpText = `Navigation
 
 Containers
   enter / i      Inspect JSON
-  l              Last 300 log lines
+  l              Last 300 log lines (/ to filter)
   v              One-shot stats
   s / x          Start / stop
   e              Interactive /bin/sh
@@ -286,4 +346,4 @@ Images, networks, volumes
   n              Pull image or create network/volume
   d              Delete selected resource
 
-Deletion and stop ask for confirmation. Press q to quit.`
+Deletion and stop ask for confirmation. Ctrl+C quits from any itop view.`

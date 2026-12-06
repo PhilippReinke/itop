@@ -37,12 +37,9 @@ func TestFilterEscapeRestoresPreviousFilter(t *testing.T) {
 	}
 }
 
-func TestEmptyCommandOpensResourcePicker(t *testing.T) {
+func TestTabOpensResourcePicker(t *testing.T) {
 	m := NewModel(&fakeRunner{})
-	m, _ = press(m, tea.KeyMsg{
-		Type: tea.KeyRunes, Runes: []rune{':'},
-	})
-	m, _ = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyTab})
 	if m.mode != "picker" || m.pickerCursor != m.view {
 		t.Fatalf("picker mode=%q cursor=%d", m.mode, m.pickerCursor)
 	}
@@ -58,43 +55,29 @@ func TestEmptyCommandOpensResourcePicker(t *testing.T) {
 	}
 }
 
-func TestResourcePickerCancelAndTypedCommand(t *testing.T) {
+func TestResourcePickerCancel(t *testing.T) {
 	m := NewModel(&fakeRunner{})
-	m, _ = press(m, tea.KeyMsg{
-		Type: tea.KeyRunes, Runes: []rune{':'},
-	})
-	m, _ = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyTab})
 	m, _ = press(m, tea.KeyMsg{Type: tea.KeyEsc})
 	if m.mode != "" || m.kind() != "containers" {
 		t.Fatal("Escape did not close the picker")
-	}
-	m, _ = press(m, tea.KeyMsg{
-		Type: tea.KeyRunes, Runes: []rune{':'},
-	})
-	for _, r := range "volumes" {
-		m, _ = press(m, tea.KeyMsg{
-			Type: tea.KeyRunes, Runes: []rune{r},
-		})
-	}
-	m, command := press(m, tea.KeyMsg{Type: tea.KeyEnter})
-	if m.mode != "" || m.kind() != "volumes" || command == nil {
-		t.Fatal("typed resource command did not switch views")
 	}
 }
 
 func TestResourcePickerTabNavigation(t *testing.T) {
 	m := NewModel(&fakeRunner{})
-	m, _ = press(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
-	m, _ = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyTab})
 	for _, step := range []struct {
 		key  tea.KeyType
 		want int
 	}{
-		{tea.KeyShiftTab, 0},
+		{tea.KeyShiftTab, 3},
+		{tea.KeyTab, 0},
 		{tea.KeyTab, 1},
 		{tea.KeyTab, 2},
 		{tea.KeyTab, 3},
-		{tea.KeyTab, 3},
+		{tea.KeyDown, 0},
+		{tea.KeyUp, 3},
 		{tea.KeyShiftTab, 2},
 	} {
 		var command tea.Cmd
@@ -233,7 +216,7 @@ func TestBusyActionCannotStartAnotherDelete(t *testing.T) {
 
 func TestLateListFromPreviousViewIsIgnored(t *testing.T) {
 	m := NewModel(&fakeRunner{})
-	m.command("images")
+	m.switchView(1)
 	message := listMsg{
 		kind:    "containers",
 		rows:    []containercli.Resource{{ID: "old"}},
@@ -399,7 +382,7 @@ func TestClosedLogPanelIgnoresLateRefresh(t *testing.T) {
 	}
 }
 
-func TestShellExitRequestsFullRedraw(t *testing.T) {
+func TestShellExitRestoresListDuringRefresh(t *testing.T) {
 	runner := &fakeRunner{
 		status: []byte(`{"status":"running"}`),
 		list:   []byte(`[{"id":"web","name":"web"}]`),
@@ -416,24 +399,146 @@ func TestShellExitRequestsFullRedraw(t *testing.T) {
 		t.Fatal("shell did not mark the terminal as busy")
 	}
 
-	next, redraw := m.Update(actionMsg{
-		label: "Shell web", external: true,
+	next, _ := m.Update(tea.WindowSizeMsg{})
+	m = next.(model)
+	next, refresh := m.Update(actionMsg{
+		label: "Shell web",
 	})
 	m = next.(model)
 	if m.busy || !strings.Contains(m.View(), "╰") {
 		t.Fatal("shell exit did not restore the list view")
 	}
-	commands := reflect.ValueOf(redraw())
-	if commands.Kind() != reflect.Slice || commands.Len() != 2 {
-		t.Fatal("shell exit did not request clear and refresh")
-	}
-	clear := commands.Index(0).Interface().(tea.Cmd)
-	if reflect.TypeOf(clear()) != reflect.TypeOf(tea.ClearScreen()) {
-		t.Fatal("shell exit did not clear the terminal first")
-	}
-	refresh := commands.Index(1).Interface().(tea.Cmd)
 	if message, ok := refresh().(listMsg); !ok ||
 		message.service != containercli.ServiceRunning {
 		t.Fatal("shell exit did not refresh the list")
+	}
+}
+
+func TestRefreshKeepsSelectedResourceAfterReorder(t *testing.T) {
+	m := NewModel(&fakeRunner{})
+	web := containercli.Resource{ID: "web"}
+	db := containercli.Resource{ID: "db"}
+	m.rows["containers"] = []containercli.Resource{web, db}
+	m.cursor = 1
+	m = m.handleList(listMsg{kind: "containers", service: containercli.ServiceRunning,
+		rows: []containercli.Resource{db, web}})
+	selected, err := m.selected()
+	if err != nil || selected.ID != db.ID {
+		t.Fatalf("selection after refresh = %v, %v", selected, err)
+	}
+}
+
+func TestTabOpensPickerAtCurrentResource(t *testing.T) {
+	m := NewModel(&fakeRunner{})
+	m.view = 2
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyTab})
+	if m.mode != "picker" || m.pickerCursor != m.view {
+		t.Fatalf("Tab opened %q at %d", m.mode, m.pickerCursor)
+	}
+}
+
+func TestLiveLogFilterIsIndependentOfResourceFilter(t *testing.T) {
+	m := NewModel(&fakeRunner{})
+	m.filter = "web"
+	m.openPanel([]string{"logs", "web"}, "Logs · web")
+	typeText := func(text string) {
+		m, _ = press(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text)})
+	}
+	typeText("/")
+	typeText("err")
+	m.handlePanel(panelMsg{id: m.panelID, body: "INFO ready\nERROR one"})
+	if m.panelLoading || strings.Contains(m.View(), "INFO ready") || !strings.Contains(m.View(), "ERROR one") {
+		t.Fatal("filter did not apply to a refresh while typing")
+	}
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m.handlePanel(panelMsg{id: m.panelID, body: "INFO ready\nERROR one\nerror two"})
+	if got := strings.Join(m.panelLines(), "|"); got != "ERROR one|error two" {
+		t.Fatalf("refreshed matches = %q", got)
+	}
+	typeText("/")
+	typeText("zzz")
+	if !strings.Contains(m.View(), "No matching log lines") {
+		t.Fatal("missing empty result feedback")
+	}
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	if m.logFilter != "err" || len(m.panelLines()) != 2 {
+		t.Fatal("cancel lost the applied log filter")
+	}
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	if len(m.panelLines()) != 3 || m.mode != "panel" || m.filter != "web" {
+		t.Fatal("clearing log filter changed panel or resource filter")
+	}
+}
+
+func TestRefreshPreservesActionFeedback(t *testing.T) {
+	m := NewModel(&fakeRunner{})
+	list := listMsg{kind: "containers", service: containercli.ServiceRunning}
+	m.showActionProgress("Stop web…")
+	m = m.handleList(list)
+	if m.status != "Stop web…" {
+		t.Fatalf("refresh replaced progress with %q", m.status)
+	}
+	m.handleAction(actionMsg{label: "Stop web"})
+	m = m.handleList(list)
+	if m.status != "Stop web complete" {
+		t.Fatalf("refresh replaced success with %q", m.status)
+	}
+	m.successUntil = m.lastRefresh
+	m = m.handleList(list)
+	if m.status != "0 containers" {
+		t.Fatalf("expired success left status %q", m.status)
+	}
+}
+
+func TestReopeningCurrentResourceKeepsFilterAndSelection(t *testing.T) {
+	m := NewModel(&fakeRunner{})
+	m.filter = "web"
+	m.rows["containers"] = []containercli.Resource{{ID: "web-1"}, {ID: "web-2"}}
+	m.cursor = 1
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyTab})
+	m, refresh := press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.mode != "" || m.filter != "web" || m.cursor != 1 || refresh == nil {
+		t.Fatalf("reopened current resource with mode %q, filter %q, and cursor %d", m.mode, m.filter, m.cursor)
+	}
+}
+
+func TestCtrlCQuitsFromEveryMode(t *testing.T) {
+	for _, mode := range []string{"", "panel", "picker", "confirm", "filter", "logFilter", "run", "pull", "create"} {
+		m := NewModel(&fakeRunner{})
+		m.mode = mode
+		m.panelArgs = []string{"logs", "web"}
+		_, command := press(m, tea.KeyMsg{Type: tea.KeyCtrlC})
+		if command == nil {
+			t.Fatalf("Ctrl+C ignored in mode %q", mode)
+		}
+		if _, ok := command().(tea.QuitMsg); !ok {
+			t.Fatalf("Ctrl+C did not quit in mode %q", mode)
+		}
+	}
+}
+
+func TestStopAllowsReadOnlyActionsOnAnotherContainer(t *testing.T) {
+	m := NewModel(&fakeRunner{})
+	m.service = containercli.ServiceRunning
+	m.rows["containers"] = []containercli.Resource{{ID: "web"}, {ID: "db"}}
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m, stop := press(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if !m.busy || stop == nil {
+		t.Fatal("stop did not start")
+	}
+	m, _ = press(m, tea.KeyMsg{Type: tea.KeyDown})
+
+	for _, key := range []tea.KeyMsg{
+		{Type: tea.KeyEnter},
+		{Type: tea.KeyRunes, Runes: []rune{'l'}},
+		{Type: tea.KeyRunes, Runes: []rune{'v'}},
+	} {
+		panel, command := press(m, key)
+		if panel.mode != "panel" || command == nil || !panel.busy {
+			t.Fatalf("%s could not open a panel while stop was running", key)
+		}
+		if panel.panelArgs[len(panel.panelArgs)-1] != "db" {
+			t.Fatalf("%s targeted %v, want db", key, panel.panelArgs)
+		}
 	}
 }

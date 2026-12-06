@@ -30,10 +30,9 @@ Bubble Tea model and rendering. See [TESTING.md](TESTING.md) for checks.
 | Key | Action |
 | --- | --- |
 | `j`/`k`, arrows | Move selection |
-| `/` | Filter current view |
-| `:` then `Enter` | Pick a resource in an overlay |
-| `:` plus a name | Open `containers`, `images`, `networks`, or `volumes` |
-| `Tab` / `Shift+Tab` in resource picker | Move selection down / up |
+| `/` | Filter the resource list or live log lines |
+| `Tab` | Pick a resource in an overlay |
+| `Tab` / `Shift+Tab` in resource picker | Cycle through resources down / up |
 | `Esc` | Back, or close the current panel or filter |
 | `Enter` or `i` | Inspect selected resource |
 | `l` / `v` | Show container logs / one-shot stats |
@@ -43,7 +42,7 @@ Bubble Tea model and rendering. See [TESTING.md](TESTING.md) for checks.
 | `d` | Delete selected resource (asks for confirmation) |
 | `Enter` or `s` when stopped | Start container service |
 | `S` | Start container service from any view |
-| `r` | Refresh; `?` help; `q` quit |
+| `r` | Refresh; `?` help; `q` quit from the list; `Ctrl+C` quit from any itop view |
 
 The run prompt accepts an image reference and starts it detached. For more
 flags, use the `container` CLI. `itop` refreshes the list every four seconds.

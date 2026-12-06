@@ -14,17 +14,21 @@ import (
 func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
 	case tea.WindowSizeMsg:
+		// A terminal handoff can report an unavailable size. Keep the last usable viewport.
+		if msg.Width <= 0 || msg.Height <= 0 {
+			return m, nil
+		}
 		m.width = msg.Width
 		m.height = msg.Height
+		m.move(0)
 		m.panelScroll = min(m.panelScroll, m.maxPanelScroll())
 		return m, nil
 	case tickMsg:
-		if m.mode == "panel" && len(m.panelArgs) > 0 &&
-			m.panelArgs[0] == "logs" && !m.panelLoading {
+		if m.panelOpen() && m.isLogs() && !m.panelLoading {
 			m.panelLoading = true
 			return m, tea.Batch(m.fetchPanel(), tick())
 		}
-		if !m.busy && m.mode == "" {
+		if m.mode == "" {
 			return m, tea.Batch(m.load(), tick())
 		}
 		return m, tick()
@@ -32,9 +36,6 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleList(msg), nil
 	case actionMsg:
 		m.handleAction(msg)
-		if msg.external {
-			return m, tea.Sequence(tea.ClearScreen, m.load())
-		}
 		return m, m.load()
 	case panelMsg:
 		m.handlePanel(msg)
@@ -52,9 +53,10 @@ func (m model) handleList(msg listMsg) model {
 	}
 
 	m.service = msg.service
+	m.listFailed = msg.err != nil
 	if msg.service == containercli.ServiceStopped {
 		m.rows[msg.kind] = nil
-		if !m.actionError {
+		if !m.busy && !m.actionError {
 			m.status = "Apple container service is stopped"
 			m.statusError = false
 		}
@@ -62,22 +64,34 @@ func (m model) handleList(msg listMsg) model {
 	}
 	if msg.err != nil {
 		m.rows[msg.kind] = nil
-		if !m.actionError {
+		if !m.busy && !m.actionError {
 			m.status = msg.err.Error()
 			m.statusError = true
 		}
 		return m
 	}
 
+	selected, selectionErr := m.selected()
 	m.rows[msg.kind] = msg.rows
-	if m.cursor >= len(m.visible()) {
+	rows := m.visible()
+	if len(rows) == 0 {
 		m.resetSelection()
+	} else {
+		if selectionErr == nil {
+			for i, row := range rows {
+				if row.ID == selected.ID {
+					m.cursor = i
+					break
+				}
+			}
+		}
+		m.move(0)
 	}
-	if !m.actionError {
+	m.lastRefresh = time.Now()
+	if !m.busy && !m.actionError && !m.lastRefresh.Before(m.successUntil) {
 		m.status = fmt.Sprintf("%d %s", len(msg.rows), msg.kind)
 		m.statusError = false
 	}
-	m.lastRefresh = time.Now()
 	return m
 }
 
@@ -92,6 +106,7 @@ func (m *model) handleAction(msg actionMsg) {
 
 	m.actionError = false
 	m.status = msg.label + " complete"
+	m.successUntil = time.Now().Add(4 * time.Second)
 	if msg.output != "" {
 		m.status += " · " + oneLine(msg.output)
 	}
@@ -99,7 +114,7 @@ func (m *model) handleAction(msg actionMsg) {
 }
 
 func (m *model) handlePanel(msg panelMsg) {
-	if m.mode != "panel" || msg.id != m.panelID {
+	if !m.panelOpen() || msg.id != m.panelID {
 		return
 	}
 	m.panelLoading = false
@@ -108,11 +123,11 @@ func (m *model) handlePanel(msg panelMsg) {
 		m.statusError = true
 		return
 	}
-	oldMax := max(0, len(strings.Split(m.panelBody, "\n"))-m.pageSize())
+	oldMax := m.maxPanelScroll()
 	followEnd := m.panelScroll >= oldMax
 	m.panelBody = cleanPanelText(msg.body)
-	newMax := max(0, len(strings.Split(m.panelBody, "\n"))-m.pageSize())
-	if len(m.panelArgs) > 0 && m.panelArgs[0] == "logs" && followEnd {
+	newMax := m.maxPanelScroll()
+	if m.isLogs() && followEnd {
 		m.panelScroll = newMax
 	} else {
 		m.panelScroll = min(m.panelScroll, newMax)
@@ -120,6 +135,9 @@ func (m *model) handlePanel(msg panelMsg) {
 }
 
 func (m model) handleKey(msg tea.KeyMsg) (model, tea.Cmd) {
+	if msg.Type == tea.KeyCtrlC {
+		return m, tea.Quit
+	}
 	switch m.mode {
 	case "panel":
 		return m.handlePanelKey(msg.String()), nil
@@ -127,7 +145,7 @@ func (m model) handleKey(msg tea.KeyMsg) (model, tea.Cmd) {
 		return m.handlePickerKey(msg.String())
 	case "confirm":
 		return m.handleConfirmKey(msg.String())
-	case "filter", "command", "run", "pull", "create":
+	case "filter", "logFilter", "run", "pull", "create":
 		return m.handleInputKey(msg)
 	default:
 		return m.handleNormalKey(msg.String())
@@ -139,9 +157,9 @@ func (m model) handlePickerKey(key string) (model, tea.Cmd) {
 	case "esc", "q":
 		m.mode = ""
 	case "j", "down", "tab":
-		m.pickerCursor = min(len(kinds)-1, m.pickerCursor+1)
+		m.pickerCursor = (m.pickerCursor + 1) % len(kinds)
 	case "k", "up", "shift+tab":
-		m.pickerCursor = max(0, m.pickerCursor-1)
+		m.pickerCursor = (m.pickerCursor + len(kinds) - 1) % len(kinds)
 	case "enter":
 		m.mode = ""
 		command := m.switchView(m.pickerCursor)
@@ -152,7 +170,19 @@ func (m model) handlePickerKey(key string) (model, tea.Cmd) {
 
 func (m model) handlePanelKey(key string) model {
 	switch key {
+	case "/":
+		if m.isLogs() {
+			m.mode = "logFilter"
+			m.input = m.logFilter
+			m.logScrollBeforeInput = m.panelScroll
+		}
 	case "esc", "q", "enter":
+		if key == "esc" && m.logFilter != "" {
+			m.logFilter = ""
+			m.panelScroll = m.maxPanelScroll()
+			break
+		}
+		m.logFilter = ""
 		m.mode = ""
 		m.panelID++
 		m.panelArgs = nil
@@ -171,7 +201,7 @@ func (m model) handlePanelKey(key string) model {
 }
 
 func (m model) maxPanelScroll() int {
-	lines := len(strings.Split(m.panelBody, "\n"))
+	lines := len(m.panelLines())
 	return max(0, lines-m.pageSize())
 }
 
@@ -182,7 +212,7 @@ func (m model) handleConfirmKey(key string) (model, tea.Cmd) {
 		m.mode = ""
 		m.pending = nil
 		return m, m.beginAction(args, label, false)
-	case "n", "esc":
+	case "n", "N", "esc":
 		m.mode = ""
 		m.pending = nil
 	}
@@ -193,6 +223,12 @@ func (m model) handleInputKey(msg tea.KeyMsg) (model, tea.Cmd) {
 	key := msg.String()
 	switch key {
 	case "esc":
+		if m.mode == "logFilter" {
+			m.mode = "panel"
+			m.input = ""
+			m.panelScroll = min(m.logScrollBeforeInput, m.maxPanelScroll())
+			return m, nil
+		}
 		if m.mode == "filter" {
 			m.filter = m.filterBeforeInput
 			m.resetSelection()
@@ -213,6 +249,9 @@ func (m model) handleInputKey(msg tea.KeyMsg) (model, tea.Cmd) {
 			m.input += string(msg.Runes)
 		}
 	}
+	if m.mode == "logFilter" {
+		m.panelScroll = 0
+	}
 	if m.mode == "filter" {
 		m.filter = m.input
 		m.resetSelection()
@@ -231,9 +270,11 @@ func (m model) submitInput() (model, tea.Cmd) {
 		m.filter = value
 		m.resetSelection()
 		return m, nil
-	case "command":
-		command := m.command(value)
-		return m, command
+	case "logFilter":
+		m.logFilter = value
+		m.mode = "panel"
+		m.panelScroll = min(m.panelScroll, m.maxPanelScroll())
+		return m, nil
 	}
 	if value == "" {
 		return m, nil
@@ -255,11 +296,11 @@ func (m model) submitInput() (model, tea.Cmd) {
 }
 
 func (m model) handleNormalKey(key string) (model, tea.Cmd) {
-	if m.busy && isActionKey(key) {
+	if m.busy && requiresIdle(key) {
 		return m, nil
 	}
 	switch key {
-	case "q", "ctrl+c":
+	case "q":
 		return m, tea.Quit
 	case "?":
 		m.panelTitle = "Help"
@@ -287,8 +328,9 @@ func (m model) handleNormalKey(key string) (model, tea.Cmd) {
 		m.filterBeforeInput = m.filter
 		m.mode = "filter"
 		m.input = m.filter
-	case ":":
-		m.prompt("command")
+	case "tab":
+		m.pickerCursor = m.view
+		m.mode = "picker"
 	case "esc":
 		if m.actionError {
 			m.actionError = false
@@ -329,15 +371,15 @@ func (m model) handleNormalKey(key string) (model, tea.Cmd) {
 		row, err := m.selected()
 		if err == nil {
 			args := containercli.DeleteArgs(m.kind(), row.ID)
-			return m, m.beginAction(args, "Delete "+row.Name, true)
+			return m, m.beginAction(args, "Delete "+row.ID, true)
 		}
 	}
 	return m, nil
 }
 
-func isActionKey(key string) bool {
+func requiresIdle(key string) bool {
 	switch key {
-	case "S", "n", "enter", "i", "v", "l", "s", "x", "e", "d":
+	case "S", "n", "s", "x", "e", "d":
 		return true
 	default:
 		return false
@@ -372,15 +414,9 @@ func (m model) handleContainerAction(key string) (model, tea.Cmd) {
 	case "x":
 		return m, m.beginAction([]string{"stop", row.ID}, "Stop "+row.Name, true)
 	case "e":
-		m.busy = true
-		m.status = "Shell " + row.Name + "…"
+		m.showActionProgress("Shell " + row.Name + "…")
 		cmd := exec.Command("container", "exec", "-it", row.ID, "/bin/sh")
-		return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
-			return actionMsg{
-				label: "Shell " + row.Name,
-				err:   err, external: true,
-			}
-		})
+		return m, runInteractive(cmd, "Shell "+row.Name)
 	default:
 		return m, nil
 	}
@@ -396,43 +432,15 @@ func oneLine(text string) string {
 }
 
 func (m *model) switchView(next int) tea.Cmd {
-	if next != m.view {
-		m.history = append(m.history, m.view)
-		m.view = next
+	if next == m.view {
+		return m.load()
 	}
+	m.history = append(m.history, m.view)
+	m.view = next
+	m.successUntil = time.Time{}
+	m.listFailed = false
 	m.filter = ""
 	m.actionError = false
 	m.resetSelection()
 	return m.load()
-}
-
-func (m *model) command(input string) tea.Cmd {
-	switch strings.ToLower(strings.TrimSpace(input)) {
-	case "c", "containers", "container", "ls":
-		return m.switchView(0)
-	case "i", "images", "image":
-		return m.switchView(1)
-	case "n", "networks", "network":
-		return m.switchView(2)
-	case "v", "volumes", "volume":
-		return m.switchView(3)
-	case "help", "?":
-		m.panelTitle = "Help"
-		m.panelBody = helpText
-		m.panelScroll = 0
-		m.mode = "panel"
-	case "q", "quit", "exit":
-		return tea.Quit
-	case "r", "refresh":
-		return m.load()
-	case "system start":
-		return m.startService()
-	case "":
-		m.pickerCursor = m.view
-		m.mode = "picker"
-	default:
-		m.status = "Unknown command: " + input
-		m.statusError = true
-	}
-	return nil
 }

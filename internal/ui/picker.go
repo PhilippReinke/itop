@@ -41,6 +41,7 @@ func (m model) pickerView() string {
 	lines[len(lines)-2] = " " + accentStyle.Render(fitWidth(
 		"  tab/shift+tab move   enter open   esc close", width-2,
 	))
+	lines[len(lines)-1] = " " + dimStyle.Render(fitWidth("  ↑/↓ move   q close", width-2))
 	return strings.Join(lines, "\n")
 }
 

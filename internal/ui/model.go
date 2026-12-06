@@ -25,10 +25,9 @@ type listMsg struct {
 }
 
 type actionMsg struct {
-	label    string
-	output   string
-	err      error
-	external bool
+	label  string
+	output string
+	err    error
 }
 
 type panelMsg struct {
@@ -43,33 +42,37 @@ type model struct {
 	cli         containercli.Runner
 	listRequest *atomic.Uint64
 
-	view              int
-	pickerCursor      int
-	history           []int
-	rows              map[string][]containercli.Resource
-	cursor            int
-	offset            int
-	width             int
-	height            int
-	filter            string
-	filterBeforeInput string
-	mode              string
-	input             string
-	panelTitle        string
-	panelBody         string
-	panelScroll       int
-	panelArgs         []string
-	panelID           uint64
-	panelLoading      bool
+	view                 int
+	pickerCursor         int
+	history              []int
+	rows                 map[string][]containercli.Resource
+	cursor               int
+	offset               int
+	width                int
+	height               int
+	filter               string
+	filterBeforeInput    string
+	mode                 string
+	input                string
+	panelTitle           string
+	panelBody            string
+	logFilter            string
+	logScrollBeforeInput int
+	panelScroll          int
+	panelArgs            []string
+	panelID              uint64
+	panelLoading         bool
 
 	pending      []string
 	pendingLabel string
 	busy         bool
 	status       string
+	listFailed   bool
 	statusError  bool
 	actionError  bool
 	service      containercli.ServiceState
 	lastRefresh  time.Time
+	successUntil time.Time
 }
 
 func NewModel(cli containercli.Runner) model {
@@ -185,6 +188,33 @@ func (m *model) openPanel(args []string, title string) tea.Cmd {
 	return m.fetchPanel()
 }
 
+func (m model) panelOpen() bool {
+	return m.mode == "panel" || m.mode == "logFilter"
+}
+
+func (m model) isLogs() bool {
+	return len(m.panelArgs) > 0 && m.panelArgs[0] == "logs"
+}
+
+func (m model) panelLines() []string {
+	lines := strings.Split(m.panelBody, "\n")
+	filter := m.logFilter
+	if m.mode == "logFilter" {
+		filter = m.input
+	}
+	if !m.isLogs() || filter == "" {
+		return lines
+	}
+	needle := strings.ToLower(filter)
+	matches := lines[:0]
+	for _, line := range lines {
+		if strings.Contains(strings.ToLower(line), needle) {
+			matches = append(matches, line)
+		}
+	}
+	return matches
+}
+
 func (m model) fetchPanel() tea.Cmd {
 	cli := m.cli
 	args := append([]string(nil), m.panelArgs...)
@@ -208,26 +238,25 @@ func (m *model) beginAction(args []string, label string, confirm bool) tea.Cmd {
 		return nil
 	}
 
+	m.showActionProgress(label + "…")
+	return m.operation(args, label)
+}
+
+func (m *model) showActionProgress(status string) {
 	m.busy = true
 	m.actionError = false
-	m.status = label + "…"
-	return m.operation(args, label)
+	m.statusError = false
+	m.successUntil = time.Time{}
+	m.status = status
 }
 
 func (m *model) startService() tea.Cmd {
 	if m.busy {
 		return nil
 	}
-	m.busy = true
-	m.actionError = false
-	m.status = "Starting Apple container service…"
+	m.showActionProgress("Starting Apple container service…")
 	cmd := exec.Command("container", "system", "start")
-	return tea.ExecProcess(cmd, func(err error) tea.Msg {
-		return actionMsg{
-			label: "Start container service",
-			err:   err, external: true,
-		}
-	})
+	return runInteractive(cmd, "Start container service")
 }
 
 func (m *model) prompt(kind string) {
